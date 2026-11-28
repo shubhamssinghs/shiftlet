@@ -24,7 +24,7 @@ fi
 badge() {
   info="$("$CS" badge-info "$1")"
   case "$info" in
-    photo\ *|image\ *) printf 'image=%s' "$(base64 < "${info#* }" | tr -d '\n')" ;;
+    photo\ *|image\ *) printf 'image=%s width=18 height=18' "$(base64 < "${info#* }" | tr -d '\n')" ;;
     *) printf 'sfimage=person.crop.square.fill sfcolor=%s' "${info#color }" ;;
   esac
 }

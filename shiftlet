@@ -240,7 +240,14 @@ JXA
 }
 
 badge_info() {   # prints "photo <png>", "image <png>" (drawn letter badge) or "color <#hex>"
-  if [ -f "$PHOTOS_DIR/$1.png" ]; then echo "photo $PHOTOS_DIR/$1.png"; return; fi
+  if [ -f "$PHOTOS_DIR/$1.png" ]; then
+    # Menu bar size: 36x36 px marked as 144 dpi shows as 18x18 pt (sharp on Retina).
+    # Also fixes pictures saved by earlier versions, which showed at double size.
+    if [ ${HAVE_OSA} = 1 ] && ! sips -g dpiWidth "$PHOTOS_DIR/$1.png" 2>/dev/null | grep -q '144'; then
+      sips -z 36 36 -s dpiWidth 144 -s dpiHeight 144 "$PHOTOS_DIR/$1.png" >/dev/null 2>&1
+    fi
+    echo "photo $PHOTOS_DIR/$1.png"; return
+  fi
   c="$(color_of "$1")"
   l="$(printf '%s' "$1" | cut -c1 | tr 'a-z' 'A-Z')"
   f="$BADGES_DIR/$1-${c#\#}.png"
