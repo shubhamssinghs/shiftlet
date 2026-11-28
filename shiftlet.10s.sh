@@ -45,6 +45,7 @@ case "$st" in
     exit 0 ;;
 esac
 
+"$CS" doctor --quick >/dev/null 2>&1   # quietly repairs interrupted switches and leftovers
 cur="$("$CS" current)"
 
 # First run
@@ -82,6 +83,7 @@ echo "Sign in to another account… | $run param2=add sfimage=plus.circle"
 echo "Rename “${cur}”… | $run param2=rename sfimage=pencil"
 echo "Change badge for “${cur}”… | $run param2=badge sfimage=photo"
 echo "Remove an account… | $run param2=remove sfimage=minus.circle"
+[ -n "$("$CS" removed 2>/dev/null)" ] && echo "Restore a removed account… | $run param2=restore sfimage=arrow.uturn.backward.circle"
 echo "---"
 echo "How it works | $run param2=help sfimage=questionmark.circle"
 echo "Show saved accounts in Finder | bash=/usr/bin/open param1=\"$STORE\" terminal=false sfimage=folder"

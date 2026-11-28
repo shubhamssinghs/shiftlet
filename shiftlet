@@ -18,7 +18,8 @@
 #   shiftlet rename <old> <new>   Rename an account
 #   shiftlet badge <name>         Change an account's badge (color or photo)
 #   shiftlet remove <name>        Move a saved account to the Trash
-#   shiftlet restore <name>       Put a removed account back from the Trash
+#   shiftlet restore <name>       Bring back a removed account
+#   shiftlet doctor               Check for and repair problems (runs automatically)
 #   shiftlet uninstall            Remove Shiftlet (asks whether to keep saved logins)
 #   shiftlet help                 Show how it works
 #
@@ -38,6 +39,8 @@ STATUS_FILE="$STORE/.status"
 IDS_FILE="$STORE/.ids"
 COLORS_FILE="$STORE/.colors"
 PHOTOS_DIR="$STORE/.photos"
+REMOVED_DIR="$STORE/.removed"   # removed accounts wait here, so they can always be restored
+LOG_FILE="$STORE/.log"
 SHARED_DIR="$STORE/_shared"
 SHARED_FILES="claude_desktop_config.json"   # copied between accounts, so MCP servers follow you
 SB_ID="com.ameba.SwiftBar"
@@ -71,7 +74,7 @@ ANIM_PID=""
 cleanup() {
   [ -n "$ANIM_PID" ] && kill "$ANIM_PID" 2>/dev/null
   rm -f "$STATUS_FILE"
-  rmdir "$LOCK_DIR" 2>/dev/null
+  rm -f "$LOCK_DIR/pid"; rmdir "$LOCK_DIR" 2>/dev/null
   refresh_menu
 }
 
@@ -181,7 +184,11 @@ exists() {   # macOS folder names ignore case: "Work" and "work" are the same ac
 lock() {
   mkdir -p "$STORE" || die "Couldn't create $STORE."
   chmod 700 "$STORE"
-  mkdir "$LOCK_DIR" 2>/dev/null || die "Another switch is already running. If that's not true, delete the folder $LOCK_DIR and try again."
+  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    clear_stale_lock
+    mkdir "$LOCK_DIR" 2>/dev/null || die "Another switch is already running. Try again in a few seconds."
+  fi
+  echo $$ > "$LOCK_DIR/pid"
   trap cleanup EXIT
 }
 
@@ -354,6 +361,114 @@ detect() {   # prints a name only when it is certain; never changes anything
   return 0
 }
 
+log() { mkdir -p "$STORE"; printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOG_FILE"; }
+
+older_than() {   # older_than <path> <seconds>
+  [ -e "$1" ] || return 1
+  m="$(stat -f %m "$1" 2>/dev/null)"                                   # macOS
+  case "$m" in ''|*[!0-9]*) m="$(stat -c %Y "$1" 2>/dev/null)" ;; esac  # Linux (tests)
+  case "$m" in ''|*[!0-9]*) return 1 ;; esac
+  [ $(( $(date +%s) - m )) -gt "$2" ]
+}
+
+clear_stale_lock() {   # a lock left behind by a run that crashed or was killed
+  [ -d "$LOCK_DIR" ] || return 0
+  pid="$(cat "$LOCK_DIR/pid" 2>/dev/null)"
+  if [ -n "$pid" ]; then kill -0 "$pid" 2>/dev/null && return 0
+  else older_than "$LOCK_DIR" 120 || return 0
+  fi
+  rm -f "$LOCK_DIR/pid"; rmdir "$LOCK_DIR" 2>/dev/null && log "Cleared a lock left by an interrupted run"
+  return 0
+}
+
+# Remove an account by moving it into Shiftlet's own Removed folder (restorable from the menu).
+remove_account() {
+  mkdir -p "$REMOVED_DIR"
+  dest="$REMOVED_DIR/$1@$(date +%Y%m%d-%H%M%S)"
+  mv "$STORE/$1" "$dest" && log "Removed $1 (kept in $dest)"
+}
+
+removed_names() {   # names of removed accounts, newest first, without duplicates
+  [ -d "$REMOVED_DIR" ] || return 0
+  ls -t "$REMOVED_DIR" 2>/dev/null | sed 's/@[0-9-]*$//' | awk '!seen[$0]++'
+}
+
+# Folders in the macOS Trash that look like a saved Claude login (from older versions or by hand).
+# Uses Finder, because macOS doesn't let scripts read the Trash directly.
+trash_logins() {
+  [ ${HAVE_OSA} = 1 ] || return 0
+  osascript 2>/dev/null <<'AS'
+set out to ""
+tell application "Finder"
+  repeat with i in (items of trash)
+    try
+      if class of i is folder then
+        if (exists folder "Local Storage" of i) or (exists file "claude_desktop_config.json" of i) or (exists folder "claude-code-sessions" of i) then
+          set out to out & (name of i) & linefeed
+        end if
+      end if
+    end try
+  end repeat
+end tell
+return out
+AS
+}
+
+restore_from_trash() {   # restore_from_trash <name in Trash> <account name>
+  [ ${HAVE_OSA} = 1 ] || return 1
+  mkdir -p "$REMOVED_DIR"
+  osascript -e "tell application \"Finder\" to move (folder \"$(esc "$1")\" of trash) to (POSIX file \"$(esc "$REMOVED_DIR")\" as alias)" >/dev/null 2>&1 || return 1
+  mv "$REMOVED_DIR/$1" "$STORE/$2" && log "Restored $2 from the Trash"
+}
+
+# Self-repair. --quick runs on every menu refresh and only makes safe, automatic fixes.
+# The full check (run by the installer) also finds lost logins in the Trash and offers to restore them.
+cmd_doctor() {
+  [ -d "$STORE" ] || return 0
+  fixed=""
+  clear_stale_lock
+  [ -d "$LOCK_DIR" ] && return 0     # a switch is running right now; leave everything alone
+  if [ -f "$STATUS_FILE" ] && older_than "$STATUS_FILE" 120; then rm -f "$STATUS_FILE"; fi
+  cur="$(active)"
+  # A switch was interrupted after Claude's folder was saved but before the next one was loaded.
+  if [ -n "$cur" ] && [ ! -d "$DATA_DIR" ] && [ -d "$STORE/$cur" ]; then
+    if mv "$STORE/$cur" "$DATA_DIR"; then
+      fixed="${fixed}Put “${cur}” back after an interrupted switch.
+"
+      log "Recovered $cur after an interrupted switch"
+    fi
+  fi
+  # A saved copy with the same name as the account in use: keep both, under different names.
+  if [ -n "$cur" ] && [ -d "$DATA_DIR" ] && [ -d "$STORE/$cur" ]; then
+    older="${cur}-older"; i=2; while [ -e "$STORE/$older" ]; do older="${cur}-older$i"; i=$((i+1)); done
+    if mv "$STORE/$cur" "$STORE/$older"; then
+      fixed="${fixed}Found two copies of “${cur}”; the saved one is now called “${older}”.
+"
+      log "Renamed duplicate $cur to $older"
+    fi
+  fi
+  # Forget detection notes for accounts that no longer exist.
+  if [ -f "$IDS_FILE" ]; then
+    tab="$(printf '\t')"
+    while IFS="$tab" read -r id n; do exists "$n" && printf '%s\t%s\n' "$id" "$n"; done < "$IDS_FILE" > "$IDS_FILE.tmp"
+    mv "$IDS_FILE.tmp" "$IDS_FILE"
+  fi
+  [ -n "$fixed" ] && printf '%s' "$fixed"
+  if [ "${1:-}" != "--quick" ]; then
+    trash_logins | while IFS= read -r t; do
+      [ -n "$t" ] || continue
+      n="$(clean_name "$(printf '%s' "$t" | sed 's/ [0-9][0-9-]*$//')")"
+      case "$(lower "$n")" in ""|claude|shiftlet|claude-accounts) continue ;; esac
+      exists "$n" && n="${n}-restored"
+      a="$(choose "Found a saved Claude login in the Trash: “${t}”.
+
+Put it back as the account “${n}”?" "Cancel" "Restore it")"
+      [ -n "$a" ] && restore_from_trash "$t" "$n" && echo "Restored “${n}” from the Trash."
+    done
+  fi
+  return 0
+}
+
 # ---------- commands ----------
 
 cmd_init() {
@@ -493,7 +608,7 @@ cmd_remove() {
 $(saved_accounts)
 EOF
     [ $# -eq 0 ] && die "There are no accounts to remove yet."
-    n="$(pick_list "Remove which account? Its saved login and local chats move to the Trash." "Remove" "$@")"
+    n="$(pick_list "Remove which account? You can restore it later from the menu." "Remove" "$@")"
     [ -z "$n" ] && exit 0
     n="${n% (in use)}"
   fi
@@ -506,22 +621,36 @@ Switch to another account first, then remove “${n}”."
   fi
   lock
   [ -d "$STORE/$n" ] || die "There's no saved account called “${n}”."
-  to_trash "$STORE/$n" || die "Couldn't move “${n}” to the Trash."
+  remove_account "$n" || die "Couldn't remove “${n}”."
   forget_name "$n"; forget_badge "$n"
-  echo "Removed “${n}”. It's in the Trash if you change your mind."
+  echo "Removed “${n}”. You can bring it back with Restore a removed account."
 }
 
-cmd_restore() {   # put a saved account back from the Trash
-  n="$(clean_name "${1:-}")"
+cmd_restore() {   # bring back a removed account (from Shiftlet's Removed folder, or the Trash)
+  n="${1:-}"
+  if [ -z "$n" ] && [ ${GUI} = 1 ]; then
+    set --
+    while IFS= read -r a; do [ -n "$a" ] && set -- "$@" "$a"; done <<LIST
+$(removed_names)
+LIST
+    [ $# -eq 0 ] && die "There are no removed accounts to restore."
+    n="$(pick_list "Restore which account?" "Restore" "$@")"
+    [ -z "$n" ] && exit 0
+  fi
+  n="$(clean_name "$n")"
   [ -n "$n" ] || die "Usage: shiftlet restore <name>"
   lock
-  exists "$n" && die "You already have an account called “${n}”. Rename it first, then restore."
-  src=""
-  for d in "$HOME/.Trash/$n" "$HOME/.Trash/$n "*; do [ -d "$d" ] && src="$d"; done
-  [ -n "$src" ] || die "There's no “${n}” in the Trash."
-  mv "$src" "$STORE/$n" || die "Couldn't restore “${n}”."
-  rm -f "$IDS_FILE"   # start account detection fresh; it relearns on the next switches
-  echo "Restored “${n}”. Switch to it from the menu."
+  target="$n"; exists "$target" && target="${n}-restored"
+  src="$(ls -td "$REMOVED_DIR/$n@"* 2>/dev/null | head -1)"
+  if [ -n "$src" ]; then
+    mv "$src" "$STORE/$target" || die "Couldn't restore “${n}”."
+  else
+    t="$(trash_logins | grep -i -m1 -E "^${n}( [0-9-]+)?$")"
+    [ -n "$t" ] || die "Couldn't find a removed account called “${n}”."
+    restore_from_trash "$t" "$target" || die "Couldn't get “${n}” back from the Trash. If macOS asked for permission to control Finder, allow it and try again."
+  fi
+  log "Restored $n as $target"
+  echo "Restored “${target}”. Switch to it from the menu."
 }
 
 cmd_uninstall() {
@@ -601,7 +730,7 @@ Your logins stay on this Mac in
   if [ ${GUI} = 1 ]; then
     osa -e "display dialog \"$(esc "$text")\" with title \"How Shiftlet works\" buttons {\"Got it\"} default button \"Got it\"" >/dev/null
   else
-    echo "$text"; echo; sed -n '11,24p' "$0" | sed 's/^# \{0,1\}//'
+    echo "$text"; echo; sed -n '11,25p' "$0" | sed 's/^# \{0,1\}//'
   fi
 }
 
@@ -620,6 +749,8 @@ case "${1:-}" in
   status)      [ -f "$STATUS_FILE" ] && cat "$STATUS_FILE" ;;
   remove|rm)   shift; cmd_remove "$@" ;;
   restore)     shift; cmd_restore "$@" ;;
+  removed)     removed_names ;;
+  doctor)      shift; cmd_doctor "$@" ;;
   uninstall)   shift; cmd_uninstall "$@" ;;
   help|"")     cmd_help ;;
   *)           die "Unknown command “${1}”. Run: shiftlet help" ;;

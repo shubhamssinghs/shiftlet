@@ -114,7 +114,11 @@ defaults write "$SB_ID" PluginDirectory "$PLUGINS"
 restart_swiftbar || fail "Couldn't start SwiftBar."
 ok "SwiftBar is using $PLUGINS"
 
-step "5. Which account is Claude signed in to?"
+step "5. Checking your saved accounts"
+out="$("$BIN" doctor </dev/tty 2>&1)"
+if [ -n "$out" ]; then echo "$out" | sed 's/^/  /'; else ok "Everything looks fine"; fi
+
+step "6. Which account is Claude signed in to?"
 cur="$("$BIN" current)"
 det="$("$BIN" detect 2>/dev/null)"
 if [ -n "$det" ] && [ "$det" = "$cur" ]; then
@@ -159,7 +163,7 @@ EOF
   fi
 fi
 
-step "6. Checking"
+step "7. Checking"
 first="$("$PLUGINS/$PLUGIN_NAME" 2>&1 | head -1)"
 case "$first" in ""|*"isn't installed"*) fail "The plugin didn't run correctly: ${first:-no output}" ;; esac
 open -g "swiftbar://refreshallplugins" 2>/dev/null; sleep 2; open -g "swiftbar://refreshallplugins" 2>/dev/null

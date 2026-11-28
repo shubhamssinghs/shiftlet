@@ -45,12 +45,13 @@ Everything is also available from Terminal: `shiftlet help`.
 - It never reads your login or tokens, never touches the Keychain, and has **no network access** or telemetry.
 - To tell which account is signed in, it only looks at the **names** of the folders Claude creates for Code sessions. When it isn't sure, it asks; it never deletes or moves a saved account on its own.
 - Your MCP server settings (`claude_desktop_config.json`) follow you between accounts.
-- Removed accounts go to the **Trash**, not deleted. Bring one back with `shiftlet restore <name>`.
+- Removed accounts are kept in Shiftlet's own folder, so you can bring them back with **Restore a removed account…**.
+- **It repairs itself.** Every time the menu refreshes it quietly fixes an interrupted switch or leftovers from a crash, and the installer also finds lost logins in the Trash and offers to restore them. Everything it does is logged in `~/Library/Application Support/Shiftlet/.log`.
 - Installed files: `~/.local/bin/shiftlet` and `~/SwiftBarPlugins/shiftlet.10s.sh`.
 
 ## Good to know
 
-- The first time it restarts Claude, macOS may ask *"SwiftBar wants to control Claude."* Click **Allow**.
+- The first time it restarts Claude, macOS may ask *"SwiftBar wants to control Claude."* Click **Allow**. When it looks for lost logins in the Trash, macOS may ask to let it control Finder.
 - Saved logins only work on the Mac where they were created.
 - Each saved account keeps its own copy of Claude's data, which can take several GB if you use Cowork.
 - If a Claude update changes where it stores data, Shiftlet may need an update. Your saved accounts stay safe in their folder.
