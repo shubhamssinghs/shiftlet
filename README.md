@@ -43,9 +43,9 @@ Everything is also available from Terminal: `shiftlet help`.
 
 - Claude keeps its login and local data in `~/Library/Application Support/Claude`. Shiftlet **moves** that folder into `~/Library/Application Support/Shiftlet/<account>` and moves the account you pick back in place. Nothing is copied, decoded or uploaded.
 - It never reads your login or tokens, never touches the Keychain, and has **no network access** or telemetry.
-- To tell which account is signed in, it only looks at the **names** of the folders Claude creates for Code sessions.
+- To tell which account is signed in, it only looks at the **names** of the folders Claude creates for Code sessions. When it isn't sure, it asks; it never deletes or moves a saved account on its own.
 - Your MCP server settings (`claude_desktop_config.json`) follow you between accounts.
-- Removed accounts go to the **Trash**, not deleted.
+- Removed accounts go to the **Trash**, not deleted. Bring one back with `shiftlet restore <name>`.
 - Installed files: `~/.local/bin/shiftlet` and `~/SwiftBarPlugins/shiftlet.10s.sh`.
 
 ## Good to know

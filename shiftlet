@@ -18,6 +18,7 @@
 #   shiftlet rename <old> <new>   Rename an account
 #   shiftlet badge <name>         Change an account's badge (color or photo)
 #   shiftlet remove <name>        Move a saved account to the Trash
+#   shiftlet restore <name>       Put a removed account back from the Trash
 #   shiftlet uninstall            Remove Shiftlet (asks whether to keep saved logins)
 #   shiftlet help                 Show how it works
 #
@@ -204,12 +205,47 @@ color_of() {
   printf '%s' "$c"
 }
 
-badge_info() {   # prints "photo <path>" or "color <#hex>"
-  if [ -f "$PHOTOS_DIR/$1.png" ]; then echo "photo $PHOTOS_DIR/$1.png"; else echo "color $(color_of "$1")"; fi
+BADGES_DIR="$STORE/.badges"
+
+draw_badge() {   # draw_badge <letter> <#hex> <out.png>: 36x36 px at 144 dpi, shown at 18 pt
+  [ ${HAVE_OSA} = 1 ] || return 1
+  osascript -l JavaScript - "$1" "$2" "$3" >/dev/null 2>&1 <<'JXA'
+ObjC.import('AppKit');
+function run(argv) {
+  var letter = argv[0], hex = argv[1], out = argv[2], px = 36;
+  var r = parseInt(hex.substr(1, 2), 16) / 255, g = parseInt(hex.substr(3, 2), 16) / 255, b = parseInt(hex.substr(5, 2), 16) / 255;
+  var rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(null, px, px, 8, 4, true, false, $.NSDeviceRGBColorSpace, 0, 0);
+  $.NSGraphicsContext.saveGraphicsState;
+  $.NSGraphicsContext.setCurrentContext($.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep));
+  $.NSColor.colorWithSRGBRedGreenBlueAlpha(r, g, b, 1).setFill;
+  $.NSBezierPath.bezierPathWithRoundedRectXRadiusYRadius($.NSMakeRect(0, 0, px, px), 9, 9).fill;
+  var attrs = $.NSMutableDictionary.alloc.init;
+  attrs.setObjectForKey($.NSFont.systemFontOfSizeWeight(22, 0.4), $.NSFontAttributeName);
+  attrs.setObjectForKey($.NSColor.whiteColor, $.NSForegroundColorAttributeName);
+  var s = $.NSString.alloc.initWithString(letter), sz = s.sizeWithAttributes(attrs);
+  s.drawAtPointWithAttributes($.NSMakePoint((px - sz.width) / 2, (px - sz.height) / 2), attrs);
+  $.NSGraphicsContext.restoreGraphicsState;
+  rep.setSize($.NSMakeSize(px / 2, px / 2));
+  rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $()).writeToFileAtomically(out, true);
+}
+JXA
+  [ -s "$3" ]
 }
 
-forget_badge() { kv_set "$COLORS_FILE" "$1" ""; rm -f "$PHOTOS_DIR/$1.png"; }
-rename_badge() { kv_rename "$COLORS_FILE" "$1" "$2"; [ -f "$PHOTOS_DIR/$1.png" ] && mv "$PHOTOS_DIR/$1.png" "$PHOTOS_DIR/$2.png"; return 0; }
+badge_info() {   # prints "photo <png>", "image <png>" (drawn letter badge) or "color <#hex>"
+  if [ -f "$PHOTOS_DIR/$1.png" ]; then echo "photo $PHOTOS_DIR/$1.png"; return; fi
+  c="$(color_of "$1")"
+  l="$(printf '%s' "$1" | cut -c1 | tr 'a-z' 'A-Z')"
+  f="$BADGES_DIR/$1-${c#\#}.png"
+  if [ ! -s "$f" ]; then
+    mkdir -p "$BADGES_DIR"; rm -f "$BADGES_DIR/$1-"*.png
+    draw_badge "$l" "$c" "$f" || { echo "color $c"; return; }
+  fi
+  echo "image $f"
+}
+
+forget_badge() { kv_set "$COLORS_FILE" "$1" ""; rm -f "$PHOTOS_DIR/$1.png" "$BADGES_DIR/$1-"*.png; }
+rename_badge() { kv_rename "$COLORS_FILE" "$1" "$2"; [ -f "$PHOTOS_DIR/$1.png" ] && mv "$PHOTOS_DIR/$1.png" "$PHOTOS_DIR/$2.png"; rm -f "$BADGES_DIR/$1-"*.png; return 0; }
 
 cmd_badge() {
   n="${1:-$(active)}"
@@ -225,7 +261,7 @@ cmd_badge() {
       sips -s format png "$f" --out "$tmp" >/dev/null 2>&1 || die "Couldn't read that image."
       w="$(sips -g pixelWidth "$tmp" | awk '/pixelWidth/{print $2}')"; h="$(sips -g pixelHeight "$tmp" | awk '/pixelHeight/{print $2}')"
       s="$w"; [ "$h" -lt "$s" ] && s="$h"
-      sips -c "$s" "$s" "$tmp" >/dev/null 2>&1 && sips -z 36 36 "$tmp" >/dev/null 2>&1 && mv "$tmp" "$PHOTOS_DIR/$n.png" || { rm -f "$tmp"; die "Couldn't resize that image."; }
+      sips -c "$s" "$s" "$tmp" >/dev/null 2>&1 && sips -z 36 36 -s dpiWidth 144 -s dpiHeight 144 "$tmp" >/dev/null 2>&1 && mv "$tmp" "$PHOTOS_DIR/$n.png" || { rm -f "$tmp"; die "Couldn't resize that image."; }
       ;;
     "Choose a color…")
       r=$((16#${c:1:2} * 257)); g=$((16#${c:3:2} * 257)); b=$((16#${c:5:2} * 257))
@@ -283,14 +319,11 @@ park_current() {
 # Claude keeps Code sessions in claude-code-sessions/<account-id>/<org-id>/. The account ID
 # of the most recently used session tells us who is signed in. Only folder names are read.
 
-account_id() {
+account_id() {   # prints the account ID only if the folder holds sessions of exactly one account
   base="$1/claude-code-sessions"
   [ -d "$base" ] || return 0
-  newest="$(find "$base" -mindepth 2 -type f -print0 2>/dev/null | xargs -0 ls -t 2>/dev/null | head -1)"
-  if [ -n "$newest" ]; then rel="${newest#"$base"/}"; id="${rel%%/*}"
-  else id="$(ls -t "$base" 2>/dev/null | head -1)"
-  fi
-  printf '%s' "$id" | grep -Eqi '^[0-9a-f-]{16,}$' && printf '%s' "$id"
+  ids="$(ls "$base" 2>/dev/null | grep -Ei '^[0-9a-f-]{16,}$')"
+  [ "$(printf '%s\n' "$ids" | grep -c .)" = 1 ] && printf '%s' "$ids"
   return 0
 }
 
@@ -309,17 +342,16 @@ forget_name() {
   mv "$IDS_FILE.tmp" "$IDS_FILE"
 }
 
-detect() {
+detect() {   # prints a name only when it is certain; never changes anything
   id="$(account_id "$DATA_DIR")"
   [ -n "$id" ] || return 0
-  if [ -f "$IDS_FILE" ]; then
-    n="$(awk -F '\t' -v i="$id" '$1==i{print $2}' "$IDS_FILE" | tail -1)"
-    if [ -n "$n" ] && exists "$n"; then printf '%s' "$n"; return 0; fi
+  n=""
+  [ -f "$IDS_FILE" ] && n="$(awk -F '\t' -v i="$id" '$1==i{print $2}' "$IDS_FILE" | tail -1)"
+  if [ -z "$n" ]; then
+    n="$(saved_accounts | while IFS= read -r x; do [ "$(account_id "$STORE/$x")" = "$id" ] && { echo "$x"; break; }; done)"
   fi
-  n="$(saved_accounts | while IFS= read -r x; do [ "$(account_id "$STORE/$x")" = "$id" ] && { echo "$x"; break; }; done)"
-  if [ -n "$n" ]; then printf '%s' "$n"; return 0; fi
-  cur="$(active)"   # an ID nobody has claimed yet belongs to the current account
-  if [ -n "$cur" ]; then remember_id "$DATA_DIR" "$cur"; printf '%s' "$cur"; fi
+  [ -n "$n" ] && exists "$n" && printf '%s' "$n"
+  return 0
 }
 
 # ---------- commands ----------
@@ -408,30 +440,28 @@ cmd_list() {
   saved_accounts | while IFS= read -r n; do [ "$n" = "$cur" ] || echo "  $n"; done
 }
 
-cmd_set_current() {
+cmd_set_current() {   # relabel the account Claude is using now; never deletes or moves saved accounts
   n="$(clean_name "${1:-}")"
   [ -n "$n" ] || die "Usage: shiftlet set-current <name>"
   lock
-  cur="$(active)"; note=""
+  cur="$(active)"
   if [ "$(lower "$cur")" = "$(lower "$n")" ]; then
     n="$cur"
   else
     match="$(find_saved "$n")"
     if [ -n "$match" ]; then
-      # Claude is signed in to an account we also have a saved copy of. The live login is
-      # newer, so the saved copy is out of date; the previous account was signed out.
-      to_trash "$STORE/$match" || die "Couldn't replace the old saved copy of “${match}”."
+      [ "${2:-}" = "--keep-older" ] || die "You also have a saved account called “${match}”. To keep both safe, give the account Claude is using now a different name, or remove the saved “${match}” first (it goes to the Trash)."
+      # Claude is really signed in to <match>. Keep the saved copy too, under a new name, in case it's newer.
+      older="${match}-older"; i=2; while [ -e "$STORE/$older" ]; do older="${match}-older$i"; i=$((i+1)); done
+      mv "$STORE/$match" "$STORE/$older" || die "Couldn't rename the saved copy of “${match}”."
+      forget_name "$match" "$older"
+      tell "Claude is now marked as “${match}”. The saved copy you had is kept as “${older}”: switch to it to check it, and remove it once you're sure you don't need it."
       n="$match"
-      [ -n "$cur" ] && { note="“${cur}” was signed out when Claude signed in to “${n}”. Add it again with Sign in to another account."; forget_name "$cur"; forget_badge "$cur"; }
-    elif [ -n "$cur" ]; then
-      forget_name "$cur" "$n"; rename_badge "$cur" "$n"
     fi
+    [ -n "$cur" ] && { forget_name "$cur" "$n"; rename_badge "$cur" "$n"; }
     echo "$n" > "$ACTIVE_FILE"
   fi
   color_of "$n" >/dev/null
-  remember_id "$DATA_DIR" "$n"
-  [ -n "$note" ] && echo "Note: $note" >&2
-  [ ${MENU} = 1 ] && [ -n "$note" ] && tell "$note"
   echo "$n"
 }
 
@@ -479,6 +509,19 @@ Switch to another account first, then remove “${n}”."
   to_trash "$STORE/$n" || die "Couldn't move “${n}” to the Trash."
   forget_name "$n"; forget_badge "$n"
   echo "Removed “${n}”. It's in the Trash if you change your mind."
+}
+
+cmd_restore() {   # put a saved account back from the Trash
+  n="$(clean_name "${1:-}")"
+  [ -n "$n" ] || die "Usage: shiftlet restore <name>"
+  lock
+  exists "$n" && die "You already have an account called “${n}”. Rename it first, then restore."
+  src=""
+  for d in "$HOME/.Trash/$n" "$HOME/.Trash/$n "*; do [ -d "$d" ] && src="$d"; done
+  [ -n "$src" ] || die "There's no “${n}” in the Trash."
+  mv "$src" "$STORE/$n" || die "Couldn't restore “${n}”."
+  rm -f "$IDS_FILE"   # start account detection fresh; it relearns on the next switches
+  echo "Restored “${n}”. Switch to it from the menu."
 }
 
 cmd_uninstall() {
@@ -531,22 +574,10 @@ ${info}" "Cancel" "Delete saved logins" "Keep them")"
       open -g "swiftbar://refreshallplugins" 2>/dev/null
     else
       remove_app=""
-      if [ -d /Applications/SwiftBar.app ]; then
-        q="SwiftBar, the menu bar app Shiftlet runs in, has no other plugins.
-
-Remove SwiftBar too? Otherwise it's just closed and won't show in your menu bar."
-        if [ ${GUI} = 1 ]; then
-          r="$(choose "$q" "Cancel" "Remove SwiftBar" "Just close it")"
-          [ "$r" = "Remove SwiftBar" ] && remove_app=1
-        else
-          printf '\n%s [y/N, Return = just close it] ' "$q" >&2
-          read -r r </dev/tty 2>/dev/null || r=""
-          case "$r" in y|Y|yes|Yes|YES) remove_app=1 ;; esac
-        fi
-      fi
+      [ -d /Applications/SwiftBar.app ] && remove_app=1   # nothing else uses it, so it goes too
       # SwiftBar may be running this script, so quit it after we finish, in the background.
       if [ -n "$remove_app" ]; then
-        sb_msg=" SwiftBar was moved to the Trash."
+        sb_msg=" SwiftBar, which nothing else was using, was moved to the Trash too."
         nohup bash -c 'sleep 2; osascript -e "tell application \"SwiftBar\" to quit" >/dev/null 2>&1; sleep 2; killall SwiftBar 2>/dev/null; dest="$HOME/.Trash/SwiftBar.app"; [ -e "$dest" ] && dest="$HOME/.Trash/SwiftBar $(date +%H%M%S).app"; mv /Applications/SwiftBar.app "$dest" 2>/dev/null || { command -v brew >/dev/null && brew uninstall --cask swiftbar >/dev/null 2>&1; }; defaults delete com.ameba.SwiftBar >/dev/null 2>&1' >/dev/null 2>&1 &
       else
         sb_msg=" SwiftBar was closed."
@@ -570,7 +601,7 @@ Your logins stay on this Mac in
   if [ ${GUI} = 1 ]; then
     osa -e "display dialog \"$(esc "$text")\" with title \"How Shiftlet works\" buttons {\"Got it\"} default button \"Got it\"" >/dev/null
   else
-    echo "$text"; echo; sed -n '11,23p' "$0" | sed 's/^# \{0,1\}//'
+    echo "$text"; echo; sed -n '11,24p' "$0" | sed 's/^# \{0,1\}//'
   fi
 }
 
@@ -588,6 +619,7 @@ case "${1:-}" in
   badge-info)  shift; badge_info "${1:-$(active)}" ;;
   status)      [ -f "$STATUS_FILE" ] && cat "$STATUS_FILE" ;;
   remove|rm)   shift; cmd_remove "$@" ;;
+  restore)     shift; cmd_restore "$@" ;;
   uninstall)   shift; cmd_uninstall "$@" ;;
   help|"")     cmd_help ;;
   *)           die "Unknown command “${1}”. Run: shiftlet help" ;;

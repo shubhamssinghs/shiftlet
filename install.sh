@@ -115,15 +115,19 @@ ok "SwiftBar is using $PLUGINS"
 step "5. Which account is Claude signed in to?"
 cur="$("$BIN" current)"
 det="$("$BIN" detect 2>/dev/null)"
-if [ -n "$det" ]; then
-  cur="$("$BIN" set-current "$det" 2>/tmp/shiftlet-note.$$)"
-  ok "Detected: Claude is signed in to “${cur}”"
-  [ -s /tmp/shiftlet-note.$$ ] && sed 's/^/  /' /tmp/shiftlet-note.$$
-  rm -f /tmp/shiftlet-note.$$
+if [ -n "$det" ] && [ "$det" = "$cur" ]; then
+  ok "Claude is signed in to “${cur}”"
+elif [ -n "$det" ] && [ -n "$cur" ]; then
+  echo "  Claude looks signed in to “${det}”, but Shiftlet last had it as “${cur}”."
+  echo "  Nothing has been changed. If “${det}” is right, choose “Fix it” in the menu; your saved copy is kept."
 elif [ -n "$cur" ]; then
   "$BIN" set-current "$cur" >/dev/null 2>&1
   ok "Claude is using “${cur}” (the account you used last)"
   echo "  Not right? Choose Rename in the menu."
+elif [ -n "$det" ]; then
+  if [ "$(ask_line "  Claude looks signed in to “${det}”. Is that right? [Y/n] ")" != "n" ]; then
+    cur="$("$BIN" set-current "$det" --keep-older 2>/dev/null)"; ok "Claude is using “${cur}”"
+  fi
 else
   known="$("$BIN" saved 2>/dev/null)"
   if [ -n "$known" ]; then

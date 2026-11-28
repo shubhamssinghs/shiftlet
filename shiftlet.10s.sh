@@ -20,15 +20,12 @@ if [ ! -x "$CS" ]; then
   exit 0
 fi
 
-# Badge for an account: its photo, or its letter in its color (an SF Symbol, so it adapts to light and dark mode).
+# Badge for an account: its photo, or its letter on a rounded square in its color.
 badge() {
   info="$("$CS" badge-info "$1")"
   case "$info" in
-    photo\ *) printf 'image=%s' "$(base64 < "${info#photo }" | tr -d '\n')" ;;
-    *)
-      l="$(printf '%s' "$1" | cut -c1 | tr 'A-Z' 'a-z')"
-      case "$l" in [a-z0-9]) sym="${l}.square.fill" ;; *) sym="person.crop.square.fill" ;; esac
-      printf 'sfimage=%s sfcolor=%s' "$sym" "${info#color }" ;;
+    photo\ *|image\ *) printf 'image=%s' "$(base64 < "${info#* }" | tr -d '\n')" ;;
+    *) printf 'sfimage=person.crop.square.fill sfcolor=%s' "${info#color }" ;;
   esac
 }
 
@@ -70,7 +67,7 @@ echo "---"
 det="$("$CS" detect 2>/dev/null)"
 if [ -n "$det" ] && [ "$det" != "$cur" ]; then
   echo "Claude is actually signed in to “${det}” | sfimage=exclamationmark.triangle sfcolor=#E8A33D"
-  echo "Fix it: mark Claude as “${det}” | $run param2=set-current param3=$det sfimage=wrench.and.screwdriver"
+  echo "Fix it: mark Claude as “${det}” | $run param2=set-current param3=$det param4=--keep-older sfimage=wrench.and.screwdriver"
   echo "---"
 fi
 echo "Claude is using “${cur}” | size=12 color=#808080"
