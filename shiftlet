@@ -1,0 +1,594 @@
+#!/bin/bash
+# Shiftlet: keep several Claude desktop accounts signed in on your Mac and switch with one click.
+# https://github.com/shubhamssinghs/shiftlet
+#
+# How it works: the Claude desktop app keeps its login and local sessions in
+# ~/Library/Application Support/Claude. Shiftlet parks that folder per account
+# and swaps folders when you switch, so every account stays signed in.
+# It never reads, decodes or uploads your login; it has no network access.
+#
+# Usage:
+#   shiftlet init <name>          Name the account Claude is signed in to right now
+#   shiftlet add <name>           Save the current account and open Claude's sign-in page for a new one
+#   shiftlet switch <name>        Switch to a saved account (Claude restarts)
+#   shiftlet list                 List accounts (* = active)
+#   shiftlet current              Print the active account
+#   shiftlet detect               Print the account Claude is signed in to, if it can tell
+#   shiftlet set-current <name>   Tell Shiftlet which account Claude is really signed in to
+#   shiftlet rename <old> <new>   Rename an account
+#   shiftlet badge <name>         Change an account's badge (color or photo)
+#   shiftlet remove <name>        Move a saved account to the Trash
+#   shiftlet uninstall            Remove Shiftlet (asks whether to keep saved logins)
+#   shiftlet help                 Show how it works
+#
+# The menu bar plugin passes --menu first, which turns on dialogs.
+# Works with the bash that ships with macOS (3.2). Not affiliated with Anthropic.
+
+set -u
+
+APP_NAME="${SHIFTLET_APP:-Claude}"
+DATA_DIR="${SHIFTLET_DATA:-$HOME/Library/Application Support/Claude}"
+STORE="${SHIFTLET_STORE:-$HOME/Library/Application Support/Shiftlet}"
+OLD_STORE="$HOME/Library/Application Support/Claude-accounts"   # earlier versions
+ACTIVE_FILE="$STORE/.active"
+NOCONFIRM_FILE="$STORE/.no-confirm"
+LOCK_DIR="$STORE/.lock"
+STATUS_FILE="$STORE/.status"
+IDS_FILE="$STORE/.ids"
+COLORS_FILE="$STORE/.colors"
+PHOTOS_DIR="$STORE/.photos"
+SHARED_DIR="$STORE/_shared"
+SHARED_FILES="claude_desktop_config.json"   # copied between accounts, so MCP servers follow you
+SB_ID="com.ameba.SwiftBar"
+PALETTE="#2F6FDB #1E9E6A #E0703A #C2456E #8A5BD6 #2BA7C4 #C99A1E #6B7280"
+
+# Test hooks (empty on a real Mac)
+QUIT_CMD="${SHIFTLET_QUIT_CMD:-}"
+OPEN_CMD="${SHIFTLET_OPEN_CMD:-}"
+RUNNING_CMD="${SHIFTLET_RUNNING_CMD:-}"
+
+MENU=0
+if [ "${1:-}" = "--menu" ]; then MENU=1; shift; fi
+HAVE_OSA=0
+command -v osascript >/dev/null 2>&1 && [ -z "${QUIT_CMD}" ] && HAVE_OSA=1
+GUI=0
+[ ${MENU} = 1 ] && [ ${HAVE_OSA} = 1 ] && GUI=1
+
+# One-time move from the earlier "Claude-accounts" folder.
+if [ ! -e "$STORE" ] && [ -d "$OLD_STORE" ] && [ -z "${SHIFTLET_STORE:-}" ]; then
+  mv "$OLD_STORE" "$STORE" 2>/dev/null
+fi
+
+# ---------- user interface ----------
+
+esc() { printf '%s' "$1" | sed 's/["\\]/\\&/g'; }
+
+# AppleScript with its dialog brought to the front, so it has the keyboard and a cursor.
+osa() { osascript -e 'activate' "$@" 2>/dev/null; }
+
+ANIM_PID=""
+cleanup() {
+  [ -n "$ANIM_PID" ] && kill "$ANIM_PID" 2>/dev/null
+  rm -f "$STATUS_FILE"
+  rmdir "$LOCK_DIR" 2>/dev/null
+  refresh_menu
+}
+
+refresh_menu() {
+  [ ${HAVE_OSA} = 1 ] && open -g "swiftbar://refreshplugin?name=shiftlet" >/dev/null 2>&1
+  return 0
+}
+
+# The menu bar shows a spinner and this text while a switch runs (no notifications).
+status() {
+  echo "$1"
+  mkdir -p "$STORE"
+  printf 'switch\t%s\n' "$1" > "$STATUS_FILE"
+  if [ -z "$ANIM_PID" ] && [ ${HAVE_OSA} = 1 ]; then
+    ( while [ -f "$STATUS_FILE" ]; do refresh_menu; sleep 0.2; done ) >/dev/null 2>&1 &
+    ANIM_PID=$!
+  fi
+  refresh_menu
+}
+
+finished() {     # show ✓ <name> briefly in the menu bar
+  echo "$2"
+  [ -n "$ANIM_PID" ] && kill "$ANIM_PID" 2>/dev/null; ANIM_PID=""
+  printf 'done\t%s\n' "$1" > "$STATUS_FILE"
+  refresh_menu
+  [ ${HAVE_OSA} = 1 ] && sleep 1.6
+  rm -f "$STATUS_FILE"
+  refresh_menu
+}
+
+die() {
+  echo "shiftlet: $1" >&2
+  [ ${GUI} = 1 ] && osa -e "display alert \"Shiftlet\" message \"$(esc "$1")\" as warning" >/dev/null
+  exit 1
+}
+
+tell() {
+  echo "$1"
+  [ ${GUI} = 1 ] && osa -e "display dialog \"$(esc "$1")\" with title \"Shiftlet\" buttons {\"OK\"} default button \"OK\"" >/dev/null
+  return 0
+}
+
+ask() {   # ask "Question" "default" -> answer, or nothing if cancelled
+  if [ ${GUI} = 1 ]; then
+    osa -e "text returned of (display dialog \"$(esc "$1")\" default answer \"$(esc "${2:-}")\" with title \"Shiftlet\" buttons {\"Cancel\", \"Continue\"} default button \"Continue\")"
+  else
+    printf '%s ' "$1" >&2; read -r r </dev/tty 2>/dev/null || r=""; printf '%s' "$r"
+  fi
+}
+
+choose() {   # choose "Message" "Cancel" ... "Default" -> button pressed, or nothing
+  msg="$1"; shift
+  list=""; last=""
+  for b in "$@"; do list="${list}\"$(esc "$b")\", "; last="$b"; done
+  if [ ${GUI} = 1 ]; then
+    osa -e "button returned of (display dialog \"$(esc "$msg")\" with title \"Shiftlet\" buttons {${list%, }} default button \"$(esc "$last")\" cancel button \"Cancel\")"
+  else
+    printf '%s\n%s? [y/N] ' "$msg" "$last" >&2; read -r r </dev/tty 2>/dev/null || r=""
+    case "$r" in y|Y|yes|Yes|YES) echo "$last" ;; esac
+  fi
+}
+
+pick_list() {   # pick_list "Prompt" "OK label" item... -> chosen item, or nothing
+  prompt="$1"; okl="$2"; shift 2
+  items=""; for i in "$@"; do items="${items}\"$(esc "$i")\", "; done
+  [ ${GUI} = 1 ] || return 0
+  osa -e "set r to choose from list {${items%, }} with title \"Shiftlet\" with prompt \"$(esc "$prompt")\" OK button name \"$(esc "$okl")\"" -e 'if r is false then return ""' -e 'return item 1 of r'
+}
+
+to_trash() {
+  base="$(basename "$1")"; dest="$HOME/.Trash/${base}"
+  [ -e "$dest" ] && dest="$HOME/.Trash/${base} $(date +%Y-%m-%d-%H%M%S)"
+  mkdir -p "$HOME/.Trash" && mv "$1" "$dest"
+}
+
+# ---------- accounts ----------
+
+clean_name() {
+  printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/[[:space:]][[:space:]]*/-/g' \
+    | tr -cd 'A-Za-z0-9._-' | sed 's/^[._-]*//' | cut -c1-40
+}
+
+active() { [ -f "$ACTIVE_FILE" ] && cat "$ACTIVE_FILE" || true; }
+
+saved_accounts() {
+  [ -d "$STORE" ] || return 0
+  for d in "$STORE"/*/; do
+    [ -d "$d" ] || continue
+    n="$(basename "$d")"
+    case "$n" in _*) continue ;; esac
+    echo "$n"
+  done
+}
+
+lower() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
+
+find_saved() {
+  want="$(lower "$1")"
+  saved_accounts | while IFS= read -r n; do [ "$(lower "$n")" = "$want" ] && echo "$n"; done | head -1
+}
+
+exists() {   # macOS folder names ignore case: "Work" and "work" are the same account
+  [ "$(lower "$(active)")" = "$(lower "$1")" ] && return 0
+  [ -n "$(find_saved "$1")" ]
+}
+
+lock() {
+  mkdir -p "$STORE" || die "Couldn't create $STORE."
+  chmod 700 "$STORE"
+  mkdir "$LOCK_DIR" 2>/dev/null || die "Another switch is already running. If that's not true, delete the folder $LOCK_DIR and try again."
+  trap cleanup EXIT
+}
+
+# ---------- badges: a color per account, or a photo ----------
+
+kv_get() { [ -f "$1" ] && awk -F '\t' -v k="$2" '$1==k{v=$2} END{print v}' "$1"; }
+kv_set() {   # kv_set file key value   (empty value removes)
+  mkdir -p "$STORE"
+  { [ -f "$1" ] && awk -F '\t' -v k="$2" '$1!=k' "$1"; [ -n "$3" ] && printf '%s\t%s\n' "$2" "$3"; } > "$1.tmp" && mv "$1.tmp" "$1"
+}
+kv_rename() { [ -f "$1" ] && awk -F '\t' -v o="$2" -v n="$3" 'BEGIN{OFS="\t"} $1==o{$1=n} {print}' "$1" > "$1.tmp" && mv "$1.tmp" "$1"; return 0; }
+
+color_of() {
+  c="$(kv_get "$COLORS_FILE" "$1")"
+  if [ -z "$c" ]; then   # give each new account the next unused color
+    used="$( [ -f "$COLORS_FILE" ] && cut -f2 "$COLORS_FILE")"
+    for p in $PALETTE; do echo "$used" | grep -qx "$p" || { c="$p"; break; }; done
+    [ -z "$c" ] && c="$(echo $PALETTE | cut -d' ' -f1)"
+    kv_set "$COLORS_FILE" "$1" "$c"
+  fi
+  printf '%s' "$c"
+}
+
+badge_info() {   # prints "photo <path>" or "color <#hex>"
+  if [ -f "$PHOTOS_DIR/$1.png" ]; then echo "photo $PHOTOS_DIR/$1.png"; else echo "color $(color_of "$1")"; fi
+}
+
+forget_badge() { kv_set "$COLORS_FILE" "$1" ""; rm -f "$PHOTOS_DIR/$1.png"; }
+rename_badge() { kv_rename "$COLORS_FILE" "$1" "$2"; [ -f "$PHOTOS_DIR/$1.png" ] && mv "$PHOTOS_DIR/$1.png" "$PHOTOS_DIR/$2.png"; return 0; }
+
+cmd_badge() {
+  n="${1:-$(active)}"
+  exists "$n" || die "There's no account called “${n}”."
+  [ ${GUI} = 1 ] || die "Change badges from the menu bar (Change badge…)."
+  c="$(color_of "$n")"
+  pick="$(pick_list "Badge for “${n}”:" "Choose" "Choose a photo…" "Choose a color…" "Use the letter (default color)")"
+  case "$pick" in
+    "Choose a photo…")
+      f="$(osa -e "POSIX path of (choose file with prompt \"Choose a photo for “$(esc "$n")”\" of type {\"public.image\"})")"
+      [ -n "$f" ] || exit 0
+      mkdir -p "$PHOTOS_DIR"; tmp="$PHOTOS_DIR/.tmp-$$.png"
+      sips -s format png "$f" --out "$tmp" >/dev/null 2>&1 || die "Couldn't read that image."
+      w="$(sips -g pixelWidth "$tmp" | awk '/pixelWidth/{print $2}')"; h="$(sips -g pixelHeight "$tmp" | awk '/pixelHeight/{print $2}')"
+      s="$w"; [ "$h" -lt "$s" ] && s="$h"
+      sips -c "$s" "$s" "$tmp" >/dev/null 2>&1 && sips -z 36 36 "$tmp" >/dev/null 2>&1 && mv "$tmp" "$PHOTOS_DIR/$n.png" || { rm -f "$tmp"; die "Couldn't resize that image."; }
+      ;;
+    "Choose a color…")
+      r=$((16#${c:1:2} * 257)); g=$((16#${c:3:2} * 257)); b=$((16#${c:5:2} * 257))
+      rgb="$(osa -e "set c to choose color default color {$r, $g, $b}" -e 'return ((item 1 of c) as text) & " " & ((item 2 of c) as text) & " " & ((item 3 of c) as text)')"
+      [ -n "$rgb" ] || exit 0
+      hex="$(echo "$rgb" | awk '{printf "#%02X%02X%02X", $1/257, $2/257, $3/257}')"
+      kv_set "$COLORS_FILE" "$n" "$hex"; rm -f "$PHOTOS_DIR/$n.png"
+      ;;
+    "Use the letter (default color)")
+      rm -f "$PHOTOS_DIR/$n.png"
+      ;;
+    *) exit 0 ;;
+  esac
+  refresh_menu
+}
+
+# ---------- the Claude app and its folder ----------
+
+is_running() {
+  if [ -n "$RUNNING_CMD" ]; then eval "$RUNNING_CMD"; return $?; fi
+  pgrep -xq "$APP_NAME"
+}
+
+quit_app() {
+  is_running || return 0
+  if [ -n "$QUIT_CMD" ]; then eval "$QUIT_CMD"
+  else osascript -e "tell application \"$APP_NAME\" to quit" >/dev/null 2>&1
+  fi
+  i=0
+  while is_running; do
+    i=$((i + 1))
+    [ $i -gt 30 ] && die "Claude didn't close within 15 seconds (it may be showing a dialog). Quit Claude yourself with ⌘Q, then try again. Nothing was changed."
+    sleep 0.5
+  done
+  sleep 1
+}
+
+open_app() { if [ -n "$OPEN_CMD" ]; then eval "$OPEN_CMD"; else open -a "$APP_NAME"; fi; }
+
+save_shared() { mkdir -p "$SHARED_DIR"; for f in $SHARED_FILES; do [ -f "$DATA_DIR/$f" ] && cp -p "$DATA_DIR/$f" "$SHARED_DIR/$f"; done; return 0; }
+load_shared() { mkdir -p "$DATA_DIR"; for f in $SHARED_FILES; do [ -f "$SHARED_DIR/$f" ] && cp -p "$SHARED_DIR/$f" "$DATA_DIR/$f"; done; return 0; }
+
+park_current() {
+  cur="$(active)"
+  [ -n "$cur" ] || die "First give the account Claude is signed in to a name (menu: Set up)."
+  [ -e "$STORE/$cur" ] && die "There's already a saved copy of “${cur}”, so nothing was changed. Open the saved accounts folder to check it."
+  if [ -d "$DATA_DIR" ]; then
+    save_shared
+    remember_id "$DATA_DIR" "$cur"
+    mv "$DATA_DIR" "$STORE/$cur" || die "Couldn't save “${cur}”. Nothing was changed."
+  fi
+}
+
+# ---------- detecting which account a Claude folder belongs to ----------
+# Claude keeps Code sessions in claude-code-sessions/<account-id>/<org-id>/. The account ID
+# of the most recently used session tells us who is signed in. Only folder names are read.
+
+account_id() {
+  base="$1/claude-code-sessions"
+  [ -d "$base" ] || return 0
+  newest="$(find "$base" -mindepth 2 -type f -print0 2>/dev/null | xargs -0 ls -t 2>/dev/null | head -1)"
+  if [ -n "$newest" ]; then rel="${newest#"$base"/}"; id="${rel%%/*}"
+  else id="$(ls -t "$base" 2>/dev/null | head -1)"
+  fi
+  printf '%s' "$id" | grep -Eqi '^[0-9a-f-]{16,}$' && printf '%s' "$id"
+  return 0
+}
+
+remember_id() {
+  id="$(account_id "$1")"
+  [ -n "$id" ] && [ -n "$2" ] || return 0
+  mkdir -p "$STORE"
+  { [ -f "$IDS_FILE" ] && grep -v "^${id}	" "$IDS_FILE"; printf '%s\t%s\n' "$id" "$2"; } > "$IDS_FILE.tmp" && mv "$IDS_FILE.tmp" "$IDS_FILE"
+}
+
+forget_name() {
+  [ -f "$IDS_FILE" ] || return 0
+  if [ -n "${2:-}" ]; then awk -F '\t' -v o="$1" -v n="$2" 'BEGIN{OFS="\t"} $2==o{$2=n} {print}' "$IDS_FILE" > "$IDS_FILE.tmp"
+  else awk -F '\t' -v o="$1" '$2!=o' "$IDS_FILE" > "$IDS_FILE.tmp"
+  fi
+  mv "$IDS_FILE.tmp" "$IDS_FILE"
+}
+
+detect() {
+  id="$(account_id "$DATA_DIR")"
+  [ -n "$id" ] || return 0
+  if [ -f "$IDS_FILE" ]; then
+    n="$(awk -F '\t' -v i="$id" '$1==i{print $2}' "$IDS_FILE" | tail -1)"
+    if [ -n "$n" ] && exists "$n"; then printf '%s' "$n"; return 0; fi
+  fi
+  n="$(saved_accounts | while IFS= read -r x; do [ "$(account_id "$STORE/$x")" = "$id" ] && { echo "$x"; break; }; done)"
+  if [ -n "$n" ]; then printf '%s' "$n"; return 0; fi
+  cur="$(active)"   # an ID nobody has claimed yet belongs to the current account
+  if [ -n "$cur" ]; then remember_id "$DATA_DIR" "$cur"; printf '%s' "$cur"; fi
+}
+
+# ---------- commands ----------
+
+cmd_init() {
+  n="$(clean_name "${1:-}")"
+  if [ -z "$n" ]; then
+    n="$(clean_name "$(ask "Which account is Claude signed in to right now?
+
+Give it a short name you'll recognise, like Work or Personal." "")")"
+    [ -z "$n" ] && exit 0
+  fi
+  lock
+  [ -n "$(active)" ] && die "Already set up: the current account is “$(active)”. Use Rename to change it."
+  exists "$n" && die "“${n}” is already used. Pick another name."
+  echo "$n" > "$ACTIVE_FILE"
+  color_of "$n" >/dev/null
+  remember_id "$DATA_DIR" "$n"
+  refresh_menu
+  echo "Claude's current account is now called “${n}”."
+}
+
+cmd_add() {
+  cur="$(active)"
+  [ -n "$cur" ] || die "First give the account Claude is signed in to now a name (menu: Set up)."
+  n="$(clean_name "${1:-}")"
+  if [ -z "$n" ]; then
+    n="$(clean_name "$(ask "Name for the account you're about to sign in to:" "")")"
+    [ -z "$n" ] && exit 0
+  fi
+  exists "$n" && die "You already have an account called “${n}”. Pick it from the menu to switch to it."
+  if [ ${MENU} = 1 ]; then
+    a="$(choose "Claude will restart and show its sign-in page.
+
+1. Sign in with the account for “${n}”.
+2. “${cur}” stays saved. Switch back any time from the menu.
+
+Never use Log out inside Claude. Switch from this menu instead." "Cancel" "Restart Claude")"
+    [ -z "$a" ] && exit 0
+  fi
+  lock
+  status "Saving “${cur}”…"
+  quit_app
+  park_current
+  load_shared
+  echo "$n" > "$ACTIVE_FILE"
+  color_of "$n" >/dev/null
+  status "Opening sign-in…"
+  open_app
+  finished "$n" "Claude is ready. Sign in with the account for “${n}”."
+}
+
+cmd_switch() {
+  t="${1:-}"
+  [ -n "$t" ] || die "Which account? Run: shiftlet list"
+  cur="$(active)"
+  [ "$cur" = "$t" ] && { echo "Already using “${t}”."; exit 0; }
+  [ -d "$STORE/$t" ] || die "There's no saved account called “${t}”."
+  if [ ${GUI} = 1 ] && [ ! -f "$NOCONFIRM_FILE" ] && is_running; then
+    a="$(choose "Switch Claude to “${t}”?
+
+Claude will restart. Anything it's in the middle of writing will stop." "Cancel" "Always switch without asking" "Switch")"
+    [ -z "$a" ] && exit 0
+    [ "$a" = "Always switch without asking" ] && { mkdir -p "$STORE"; touch "$NOCONFIRM_FILE"; }
+  fi
+  lock
+  status "Saving “${cur}”…"
+  quit_app
+  park_current
+  status "Loading “${t}”…"
+  if ! mv "$STORE/$t" "$DATA_DIR"; then
+    mv "$STORE/$cur" "$DATA_DIR" 2>/dev/null
+    die "Couldn't load “${t}”, so Claude was left on “${cur}”."
+  fi
+  load_shared
+  echo "$t" > "$ACTIVE_FILE"
+  remember_id "$DATA_DIR" "$t"
+  status "Restarting Claude…"
+  open_app
+  finished "$t" "Claude is now using “${t}”."
+}
+
+cmd_list() {
+  cur="$(active)"
+  [ -n "$cur" ] && echo "* $cur"
+  saved_accounts | while IFS= read -r n; do [ "$n" = "$cur" ] || echo "  $n"; done
+}
+
+cmd_set_current() {
+  n="$(clean_name "${1:-}")"
+  [ -n "$n" ] || die "Usage: shiftlet set-current <name>"
+  lock
+  cur="$(active)"; note=""
+  if [ "$(lower "$cur")" = "$(lower "$n")" ]; then
+    n="$cur"
+  else
+    match="$(find_saved "$n")"
+    if [ -n "$match" ]; then
+      # Claude is signed in to an account we also have a saved copy of. The live login is
+      # newer, so the saved copy is out of date; the previous account was signed out.
+      to_trash "$STORE/$match" || die "Couldn't replace the old saved copy of “${match}”."
+      n="$match"
+      [ -n "$cur" ] && { note="“${cur}” was signed out when Claude signed in to “${n}”. Add it again with Sign in to another account."; forget_name "$cur"; forget_badge "$cur"; }
+    elif [ -n "$cur" ]; then
+      forget_name "$cur" "$n"; rename_badge "$cur" "$n"
+    fi
+    echo "$n" > "$ACTIVE_FILE"
+  fi
+  color_of "$n" >/dev/null
+  remember_id "$DATA_DIR" "$n"
+  [ -n "$note" ] && echo "Note: $note" >&2
+  [ ${MENU} = 1 ] && [ -n "$note" ] && tell "$note"
+  echo "$n"
+}
+
+cmd_rename() {
+  old="${1:-}"; new="$(clean_name "${2:-}")"
+  [ -z "$old" ] && old="$(active)"
+  [ -n "$old" ] || die "There's no account to rename yet."
+  if [ -z "$new" ]; then
+    new="$(clean_name "$(ask "New name for “${old}”:" "$old")")"
+    [ -z "$new" ] && exit 0
+  fi
+  [ "$new" = "$old" ] && exit 0
+  lock
+  [ "$(lower "$new")" != "$(lower "$old")" ] && exists "$new" && die "“${new}” is already used."
+  if [ "$(active)" = "$old" ]; then echo "$new" > "$ACTIVE_FILE"
+  elif [ -d "$STORE/$old" ]; then mv "$STORE/$old" "$STORE/$new" || die "Couldn't rename it."
+  else die "There's no account called “${old}”."
+  fi
+  forget_name "$old" "$new"; rename_badge "$old" "$new"
+  echo "Renamed “${old}” to “${new}”."
+}
+
+cmd_remove() {
+  n="${1:-}"; cur="$(active)"
+  if [ -z "$n" ] && [ ${GUI} = 1 ]; then
+    set --
+    [ -n "$cur" ] && set -- "${cur} (in use)"
+    while IFS= read -r a; do [ -n "$a" ] && set -- "$@" "$a"; done <<EOF
+$(saved_accounts)
+EOF
+    [ $# -eq 0 ] && die "There are no accounts to remove yet."
+    n="$(pick_list "Remove which account? Its saved login and local chats move to the Trash." "Remove" "$@")"
+    [ -z "$n" ] && exit 0
+    n="${n% (in use)}"
+  fi
+  [ -n "$n" ] || die "Which account? Run: shiftlet list"
+  if [ "$n" = "$cur" ]; then
+    tell "“${n}” is the account Claude is using right now, so it can't be removed.
+
+Switch to another account first, then remove “${n}”."
+    exit 0
+  fi
+  lock
+  [ -d "$STORE/$n" ] || die "There's no saved account called “${n}”."
+  to_trash "$STORE/$n" || die "Couldn't move “${n}” to the Trash."
+  forget_name "$n"; forget_badge "$n"
+  echo "Removed “${n}”. It's in the Trash if you change your mind."
+}
+
+cmd_uninstall() {
+  mode="${1:-}"
+  a="$(choose "Uninstall Shiftlet?
+
+Claude stays signed in to the account it's using now." "Cancel" "Uninstall")"
+  [ -z "$a" ] && exit 0
+
+  if [ -z "$mode" ] && [ -d "$STORE" ]; then
+    names="$(active)"; saved="$(saved_accounts | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
+    [ -n "$saved" ] && names="${names}${names:+, }${saved}"
+    info="Saved: ${names:-none}
+
+• Keep them: if you install Shiftlet again, your accounts are still there.
+• Delete: they move to the Trash, and next time you'll sign in to each account again."
+    if [ ${GUI} = 1 ]; then
+      d="$(choose "Also delete your saved logins?
+
+${info}" "Cancel" "Delete saved logins" "Keep them")"
+      [ -z "$d" ] && exit 0
+      [ "$d" = "Delete saved logins" ] && mode="--delete-data" || mode="--keep-data"
+    else
+      printf '\n%s\n\nDelete your saved logins too? [y/N, Return = keep them] ' "$info" >&2
+      read -r r </dev/tty 2>/dev/null || r=""
+      case "$r" in y|Y|yes|Yes|YES) mode="--delete-data" ;; *) mode="--keep-data" ;; esac
+    fi
+  fi
+
+  pdir="$(defaults read "$SB_ID" PluginDirectory 2>/dev/null)"; pdir="${pdir/#\~/$HOME}"
+  for d in "$HOME/SwiftBarPlugins" "$pdir"; do
+    [ -n "$d" ] || continue
+    for f in "$d"/shiftlet.*.sh "$d"/claude-accounts.*.sh; do [ -e "$f" ] && rm -f "$f"; done
+  done
+  rm -f "$HOME/.local/bin/shiftlet" "$HOME/.local/bin/claude-switch"
+
+  if [ "$mode" = "--delete-data" ] && [ -d "$STORE" ]; then
+    to_trash "$STORE" && msg="Saved logins were moved to the Trash." || msg="Couldn't move the saved logins to the Trash; they're still in $STORE."
+  else
+    msg="Your saved logins are kept. Install again any time to pick up where you left off."
+  fi
+
+  sb_msg=""
+  if [ ${HAVE_OSA} = 1 ]; then
+    others=""
+    for d in "$HOME/SwiftBarPlugins" "$pdir"; do
+      [ -n "$d" ] && [ -d "$d" ] && others="${others}$(ls -A "$d" 2>/dev/null | grep -v '^\.')"
+    done
+    if [ -n "$others" ]; then
+      open -g "swiftbar://refreshallplugins" 2>/dev/null
+    else
+      remove_app=""
+      if [ -d /Applications/SwiftBar.app ]; then
+        q="SwiftBar, the menu bar app Shiftlet runs in, has no other plugins.
+
+Remove SwiftBar too? Otherwise it's just closed and won't show in your menu bar."
+        if [ ${GUI} = 1 ]; then
+          r="$(choose "$q" "Cancel" "Remove SwiftBar" "Just close it")"
+          [ "$r" = "Remove SwiftBar" ] && remove_app=1
+        else
+          printf '\n%s [y/N, Return = just close it] ' "$q" >&2
+          read -r r </dev/tty 2>/dev/null || r=""
+          case "$r" in y|Y|yes|Yes|YES) remove_app=1 ;; esac
+        fi
+      fi
+      # SwiftBar may be running this script, so quit it after we finish, in the background.
+      if [ -n "$remove_app" ]; then
+        sb_msg=" SwiftBar was moved to the Trash."
+        nohup bash -c 'sleep 2; osascript -e "tell application \"SwiftBar\" to quit" >/dev/null 2>&1; sleep 2; killall SwiftBar 2>/dev/null; dest="$HOME/.Trash/SwiftBar.app"; [ -e "$dest" ] && dest="$HOME/.Trash/SwiftBar $(date +%H%M%S).app"; mv /Applications/SwiftBar.app "$dest" 2>/dev/null || { command -v brew >/dev/null && brew uninstall --cask swiftbar >/dev/null 2>&1; }; defaults delete com.ameba.SwiftBar >/dev/null 2>&1' >/dev/null 2>&1 &
+      else
+        sb_msg=" SwiftBar was closed."
+        nohup bash -c 'sleep 2; osascript -e "tell application \"SwiftBar\" to quit" >/dev/null 2>&1; sleep 2; killall SwiftBar 2>/dev/null' >/dev/null 2>&1 &
+      fi
+    fi
+  fi
+  tell "Shiftlet is uninstalled. ${msg}${sb_msg}"
+}
+
+cmd_help() {
+  text="Shiftlet keeps each of your Claude accounts signed in, so switching doesn't need a new login.
+
+• Click an account in the menu to switch. Claude restarts already signed in.
+• To add one, choose “Sign in to another account…”.
+• Never use Log out inside Claude. It ends that login.
+• Wrong name showing? Use Rename.
+
+Your logins stay on this Mac in
+~/Library/Application Support/Shiftlet"
+  if [ ${GUI} = 1 ]; then
+    osa -e "display dialog \"$(esc "$text")\" with title \"How Shiftlet works\" buttons {\"Got it\"} default button \"Got it\"" >/dev/null
+  else
+    echo "$text"; echo; sed -n '11,23p' "$0" | sed 's/^# \{0,1\}//'
+  fi
+}
+
+case "${1:-}" in
+  init)        shift; cmd_init "$@" ;;
+  add)         shift; cmd_add "$@" ;;
+  switch)      shift; cmd_switch "$@" ;;
+  list|ls)     cmd_list ;;
+  current)     active ;;
+  saved)       saved_accounts ;;
+  detect)      detect; echo ;;
+  set-current) shift; cmd_set_current "$@" ;;
+  rename)      shift; cmd_rename "$@" ;;
+  badge)       shift; cmd_badge "$@" ;;
+  badge-info)  shift; badge_info "${1:-$(active)}" ;;
+  status)      [ -f "$STATUS_FILE" ] && cat "$STATUS_FILE" ;;
+  remove|rm)   shift; cmd_remove "$@" ;;
+  uninstall)   shift; cmd_uninstall "$@" ;;
+  help|"")     cmd_help ;;
+  *)           die "Unknown command “${1}”. Run: shiftlet help" ;;
+esac
