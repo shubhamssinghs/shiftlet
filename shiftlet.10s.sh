@@ -20,6 +20,9 @@ if [ ! -x "$CS" ]; then
   exit 0
 fi
 
+# A fixed-width space (U+2002) between a badge and its name; SwiftBar adds almost none.
+GAP="$(printf '\342\200\202')"
+
 # Badge for an account: its photo, or its letter on a rounded square in its color.
 badge() {
   info="$("$CS" badge-info "$1")"
@@ -63,7 +66,7 @@ if [ -z "$cur" ]; then
   exit 0
 fi
 
-echo "$cur | $(badge "$cur")"
+echo "${GAP}${cur} | $(badge "$cur")"
 echo "---"
 det="$("$CS" detect 2>/dev/null)"
 if [ -n "$det" ] && [ "$det" != "$cur" ]; then
@@ -72,11 +75,11 @@ if [ -n "$det" ] && [ "$det" != "$cur" ]; then
   echo "---"
 fi
 echo "Claude is using “${cur}” | size=12 color=#808080"
-echo "$cur | checked=true $(badge "$cur")"
+echo "${GAP}${cur} | checked=true $(badge "$cur")"
 "$CS" list | while IFS= read -r line; do
   case "$line" in "* "*|"") continue ;; esac
   name="${line#  }"
-  echo "$name | $run param2=switch param3=$name $(badge "$name")"
+  echo "${GAP}${name} | $run param2=switch param3=$name $(badge "$name")"
 done
 echo "---"
 echo "Sign in to another account… | $run param2=add sfimage=plus.circle"
