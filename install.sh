@@ -58,7 +58,7 @@ restart_swiftbar() {
     i=0; while pgrep -xq SwiftBar && [ $i -lt 20 ]; do sleep 0.25; i=$((i+1)); done
     pgrep -xq SwiftBar && killall SwiftBar 2>/dev/null
   fi
-  open -a SwiftBar || return 1
+  open "$SB_APP" || return 1
   i=0; while ! pgrep -xq SwiftBar && [ $i -lt 20 ]; do sleep 0.25; i=$((i+1)); done
   sleep 1; open -g "swiftbar://refreshallplugins" 2>/dev/null
   return 0
@@ -91,7 +91,9 @@ if [ -d "$SB_APP" ]; then
   ok "SwiftBar is installed"
 elif command -v brew >/dev/null 2>&1; then
   echo "  Installing SwiftBar with Homebrew…"
-  brew install --cask swiftbar >/dev/null || fail "Homebrew couldn't install SwiftBar. Install it from https://swiftbar.app and run this again."
+  # reinstall also covers the case where Homebrew still lists SwiftBar but the app was deleted
+  brew reinstall --cask swiftbar >/dev/null 2>&1 || brew install --cask swiftbar >/dev/null 2>&1 || fail "Homebrew couldn't install SwiftBar. Install it from https://swiftbar.app and run this again."
+  [ -d "$SB_APP" ] || fail "SwiftBar didn't install. Install it from https://swiftbar.app and run this again."
   ok "Installed SwiftBar"
 else
   open "https://swiftbar.app"

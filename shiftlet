@@ -577,8 +577,8 @@ ${info}" "Cancel" "Delete saved logins" "Keep them")"
       [ -d /Applications/SwiftBar.app ] && remove_app=1   # nothing else uses it, so it goes too
       # SwiftBar may be running this script, so quit it after we finish, in the background.
       if [ -n "$remove_app" ]; then
-        sb_msg=" SwiftBar, which nothing else was using, was moved to the Trash too."
-        nohup bash -c 'sleep 2; osascript -e "tell application \"SwiftBar\" to quit" >/dev/null 2>&1; sleep 2; killall SwiftBar 2>/dev/null; dest="$HOME/.Trash/SwiftBar.app"; [ -e "$dest" ] && dest="$HOME/.Trash/SwiftBar $(date +%H%M%S).app"; mv /Applications/SwiftBar.app "$dest" 2>/dev/null || { command -v brew >/dev/null && brew uninstall --cask swiftbar >/dev/null 2>&1; }; defaults delete com.ameba.SwiftBar >/dev/null 2>&1' >/dev/null 2>&1 &
+        sb_msg=" SwiftBar, which nothing else was using, was removed too."
+        nohup bash -c 'sleep 2; osascript -e "tell application \"SwiftBar\" to quit" >/dev/null 2>&1; sleep 2; killall SwiftBar 2>/dev/null; if command -v brew >/dev/null && brew list --cask swiftbar >/dev/null 2>&1; then brew uninstall --cask swiftbar >/dev/null 2>&1; else dest="$HOME/.Trash/SwiftBar.app"; [ -e "$dest" ] && dest="$HOME/.Trash/SwiftBar $(date +%H%M%S).app"; mv /Applications/SwiftBar.app "$dest" 2>/dev/null; fi; defaults delete com.ameba.SwiftBar >/dev/null 2>&1' >/dev/null 2>&1 &
       else
         sb_msg=" SwiftBar was closed."
         nohup bash -c 'sleep 2; osascript -e "tell application \"SwiftBar\" to quit" >/dev/null 2>&1; sleep 2; killall SwiftBar 2>/dev/null' >/dev/null 2>&1 &
